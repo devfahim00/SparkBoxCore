@@ -29,9 +29,15 @@ pub struct MovieBoxClient {
     pub(crate) http: reqwest::Client,
     pub(crate) config: Config,
     pub(crate) device_id: String,
+    /// Randomised oneroom handset identity; `None` in legacy mode.
+    pub(crate) identity: Option<crate::identity::Identity>,
+    /// Rotating start index into the mobile host pool.
+    pub(crate) active_host: std::sync::atomic::AtomicUsize,
+    /// Mobile visitor session (token + expiry + uid).
+    pub(crate) session: tokio::sync::Mutex<Option<crate::session::Session>>,
+    /// Serialises session bootstraps.
+    pub(crate) init_lock: tokio::sync::Mutex<()>,
     block_adult: AtomicBool,
-    /// Cached mobile guest token + fetch time (ms).
-    pub(crate) guest: tokio::sync::Mutex<Option<(String, u64)>>,
     /// Cached web (h5) guest token.
     pub(crate) h5_guest: tokio::sync::Mutex<Option<String>>,
     /// Diagnostics of the last `streams()` attempt, used in its error text.
@@ -55,17 +61,29 @@ impl MovieBoxClient {
     pub fn with_config(config: Config) -> Self {
         // Modest transport timeouts so a dead endpoint fails over quickly
         // (the Dart client had none and could hang forever on bad networks).
-        let http = reqwest::Client::builder()
+        // Oneroom mode keeps redirects visible so a migrating host can be
+        // detected and skipped during failover.
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("reqwest::Client builds");
+            .timeout(std::time::Duration::from_secs(30));
+        if config.is_oneroom() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let http = builder.build().expect("reqwest::Client builds");
+        let identity = if config.is_oneroom() {
+            Some(crate::identity::generate())
+        } else {
+            None
+        };
         Self {
             http,
             config,
             device_id: crate::signing::random_device_id(),
+            identity,
+            active_host: std::sync::atomic::AtomicUsize::new(0),
+            session: tokio::sync::Mutex::new(None),
+            init_lock: tokio::sync::Mutex::new(()),
             block_adult: AtomicBool::new(true),
-            guest: tokio::sync::Mutex::new(None),
             h5_guest: tokio::sync::Mutex::new(None),
             last_note: std::sync::Mutex::new(String::new()),
         }
@@ -79,6 +97,13 @@ impl MovieBoxClient {
     /// This client run's random device id (sent inside `x-client-info`).
     pub fn device_id(&self) -> &str {
         &self.device_id
+    }
+
+    /// The randomised oneroom handset identity in use — UA, `x-client-info`
+    /// and spoofed `x-forwarded-for` IP. `None` when the client runs with
+    /// [`identityMode`](crate::config::Config::identity_mode) = `"legacy"`.
+    pub fn identity(&self) -> Option<&crate::identity::Identity> {
+        self.identity.as_ref()
     }
 
     /// "Block adult content" switch (default ON). Applies to every subject

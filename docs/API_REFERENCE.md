@@ -9,6 +9,7 @@ library (`sparkbox-core`) and the C-ABI FFI layer (`sparkbox-ffi`).
   - [Models](#models)
   - [`CoreError`](#coreerror)
   - [`signing` module](#signing-module)
+  - [`identity` module](#identity-module-020)
   - [`parse` module](#parse-module)
   - [`content_filter` module](#content_filter-module)
 - [FFI API (C ABI)](#ffi-api)
@@ -45,7 +46,8 @@ let sections = client.home().await?;   // Result<Vec<HomeSection>, CoreError>
 | `MovieBoxClient::with_config(config: Config) -> Self` | Custom [`Config`](#config). |
 | `Default::default() -> Self` | Same as [`new`](#movieboxclient). |
 | `client.config() -> &Config` | The active configuration. |
-| `client.device_id() -> &str` | This client's random 16-byte hex device id (sent in `x-client-info`). |
+| `client.device_id() -> &str` | This client's random 16-byte hex device id (sent in `x-client-info` in legacy mode). |
+| `client.identity() -> Option<&Identity>` | The randomised oneroom handset identity (UA + client-info + spoofed IP) in use; `None` in legacy mode (0.2.0). |
 | `client.block_adult() -> bool` | Current adult-filter state (default `true`). |
 | `client.set_block_adult(blocked: bool)` | Toggle the adult filter. Applies to everything parsed afterwards. |
 | `MovieBoxClient::version() -> &'static str` | Associated: the core version. |
@@ -61,7 +63,18 @@ let sections = client.home().await?;   // Result<Vec<HomeSection>, CoreError>
 | `detail_rich(item: &MediaItem)` | `Result<DetailRich>` | Full detail: merged description/stills, dub variants, up to 15 cast members. Resolves a missing `detail_path` via the mobile API first. |
 | `play_detail(item: &MediaItem)` | `Result<Detail>` | The play-flow handle for an item (h5 base + token + path). Feed its result to [`streams`](#streams). |
 | `seasons(subject_id: &str)` | `Result<Vec<Season>>` | Seasons of a series, sorted by season number. Empty for movies. |
-| `streams(d: &Detail, se: i64, ep: i64, is_series: bool)` | `Result<StreamsResult>` | Resolve playable links + subtitles. See [stream resolution](MOVIEBOX_PROTOCOL.md#stream-resolution-algorithm). Movies try `se/ep = 0/0` then `1/1` regardless of the passed values; series use the given numbers. Links sorted "Original" variant first, then quality desc. Fails with `Api("No streams (se=… ep=…) | …")` when nothing resolves. |
+| `streams(d: &Detail, se: i64, ep: i64, is_series: bool)` | `Result<StreamsResult>` | Resolve playable links + subtitles. See [stream resolution](MOVIEBOX_PROTOCOL.md#stream-resolution-algorithm). Movies try `se/ep = 0/0` then `1/1` regardless of the passed values; series use the given numbers. Links sorted "Original" variant first, then quality desc. Fails with `Api("No streams (se=… ep=…) \| …")` when nothing resolves. Since 0.2.0: when the h5 play call yields nothing (`403 PLAY_V2_REQUIRED` on part of the catalog), every variant is retried through the mobile `play-info/v2` manifest with the standalone client's CDN headers. |
+| `home_page(tab_id: &str, page: u64)` | `Result<Value>` | Raw `tab-operating` envelope for any tab/page (0.2.0). |
+| `play_info_v2(subject_id: &str, se: i64, ep: i64)` | `Result<Value>` | Raw `play-info/v2` play manifest (`data.streams[]`; se/ep omitted when both 0). |
+| `episode_resources(subject_id: &str, se: i64, ep: i64)` | `Result<Value>` | Raw episode-scoped `resource/v2` listing (`list[]` + `pager`). |
+| `resource_page(subject_id: &str, se: i64, ep: i64, resolution: u32, page: u64)` | `Result<Value>` | Raw paginated `resource` listing; `resolution = 0` disables the quality filter. |
+| `resource_position(subject_id: &str, resource_id: &str, fail_url: &str)` | `Result<Value>` | Raw `resource-position/v2` — recovers a direct file URL when a resource serves a placeholder clip. |
+| `ext_captions(subject_id: &str, resource_id: &str)` | `Result<Value>` | Raw `get-ext-captions` envelope for one resource. |
+
+The six raw methods return the complete upstream JSON envelope (usually
+`{code, data, …}`) untouched; combine them with `play_detail` ids when you need
+more than the facade exposes. Failures surface as `CoreError::Api("mobile HTTP
+<code>…")` / `… all mobile hosts failed …`.
 
 **Recommended play flow**
 
@@ -91,27 +104,33 @@ defaults. Derives `Clone`, `PartialEq`, `Serialize`, `Deserialize`.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `mobile_base` | `String` | `https://api3.aoneroom.com` | Mobile BFF origin. |
-| `token_url` | `String` | `https://apig.inmoviebox.com/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1` | Guest-token bootstrap URL. |
+| `mobile_base` | `String` | `https://api6.aoneroom.com` | Mobile BFF origin — the head of the default host pool; overriding it (0.1.x style) pins a single host. |
+| `mobile_hosts` | `Vec<String>` | the 7-host pool (`api6/api5/api4/api4sg/api3/api6sg.aoneroom.com` + `api.inmoviebox.com`) | Mobile BFF host pool with failover (0.2.0); overrides `mobile_base` when it differs from the compiled pool. |
+| `identity_mode` | `String` | `"oneroom"` | Client identity flavor: randomised oneroom handset (default) or `"legacy"` for the pre-0.2.0 fixed mbox.in v3/v4 header set. |
+| `token_url` | `String` | `https://apig.inmoviebox.com/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1` | Legacy/fallback guest-token bootstrap URL. |
 | `h5_base` | `String` | `https://movie-box.co` | Web (h5) API origin. |
 | `h5_referer` | `String` | `https://mzfi.me/` | `Referer` sent on web calls. |
 | `secret_b64` | `String` | `76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O` | Base64 HMAC-MD5 signing key. |
-| `ua_v3` / `ua_v4` | `String` | the two Android app UAs | User-Agents for signed calls. |
+| `ua_v3` / `ua_v4` | `String` | the two Android app UAs | User-Agents for signed calls (legacy identity mode only). |
 | `ua_desktop` / `ua_mobile` | `String` | browser UAs | User-Agents for web/play calls. |
 | `timezone` | `String` | `Asia/Calcutta` | Timezone in `x-client-info` (affects release dates). |
 | `region` | `String` | `IN` | Region in `x-client-info`. |
-| `guest_token_ttl_ms` | `u64` | `3_600_000` | Mobile guest-token cache lifetime. |
-| `client_info_v3` / `client_info_v4` | `Option<String>` | `None` | Replace the whole `x-client-info` JSON (advanced). |
+| `guest_token_ttl_ms` | `u64` | `3_600_000` | Mobile guest-token cache lifetime (legacy identity mode). |
+| `client_info_v3` / `client_info_v4` | `Option<String>` | `None` | Replace the whole `x-client-info` JSON (advanced, legacy mode). |
 
 | Method | Signature | Description |
 | --- | --- | --- |
 | Default | `Config::default() -> Self` | Compiled-in defaults. |
 | serialize | `to_json(&self) -> String` | Pretty camelCase JSON blob. |
 | parse | `from_json(json: &str) -> Result<Self>` | Parse a blob; unknown keys ignored, missing keys default. |
+| hosts | `hosts(&self) -> Vec<String>` | Effective mobile host pool — `mobileHosts` override, else a `mobileBase` pin, else the compiled pool. |
+| identity | `is_oneroom(&self) -> bool` | Whether the randomised oneroom identity is active (anything but `"legacy"`). |
 
-Default constants are also public: `DEFAULT_MOBILE_BASE`, `DEFAULT_TOKEN_URL`,
-`DEFAULT_H5_BASE`, `DEFAULT_H5_REFERER`, `DEFAULT_SECRET_B64`, `DEFAULT_UA_V3`,
-`DEFAULT_UA_V4`, `DEFAULT_UA_DESKTOP`, `DEFAULT_UA_MOBILE`.
+Default constants are also public: `DEFAULT_MOBILE_BASE`, `DEFAULT_MOBILE_HOSTS`,
+`VISITOR_LOGIN_PATH`, `DEFAULT_TOKEN_URL`, `DEFAULT_H5_BASE`, `DEFAULT_H5_REFERER`,
+`DEFAULT_SECRET_B64`, `STOCK_CERT_SHA256` (in `signing`), `DEFAULT_UA_V3`,
+`DEFAULT_UA_V4`, `DEFAULT_UA_DESKTOP`, `DEFAULT_UA_MOBILE`, `IDENTITY_MODE_ONEROOM`,
+`IDENTITY_MODE_LEGACY`.
 
 ---
 
@@ -242,8 +261,22 @@ protocol debugging. Details and worked examples:
 | `canonical` | `(method, accept, content_type, url, body: Option<&str>, ts: u64) -> String` | The 7-line `\n`-joined canonical string (body MD5 caps at 102 400 bytes; empty path → `/`). |
 | `signature` | `(method, accept, content_type, url, body, ts, key: &[u8]) -> String` | `"{ms}\|2\|{base64(hmac_md5(key, canonical))}"`. |
 | `decode_key` | `(&str) -> Result<Vec<u8>, CoreErrorish>` | Base64-decode `Config::secret_b64`. |
-| `client_info` | `(v4: bool, device_id: &str, override_json: Option<&str>) -> String` | The `x-client-info` JSON (override wins when set). |
+| `client_build_tag` | `(ts_ms: u64) -> String` | Fresh `x-client-build` value for the stock certificate (0.2.0). |
+| `build_tag_for_cert` | `(ts_ms: u64, rand: u32, cert_sha256_hex: &str) -> String` | Build tag for an arbitrary certificate (test vector hook). |
+| `inject_build_tag` | `(client_info_json: &str, tag: &str) -> String` | Insert/replace the `X-Client-Build` key inside an `x-client-info` blob. |
+| `client_info` | `(v4: bool, device_id: &str, override_json: Option<&str>) -> String` | The legacy `x-client-info` JSON (override wins when set). |
 | `random_device_id` | `() -> String` | 32-char random hex (16 bytes). |
+
+### `identity` module (0.2.0)
+
+The randomised oneroom handset identity. `Identity { user_agent, client_info, spoofed_ip }`.
+
+| Function | Signature | Description |
+| --- | --- | --- |
+| `generate` | `() -> Identity` | Random Redmi model / Android 9–13 / GAID / network / timezone, version codes 50020117–21, `sp_code:"40401"`, `X-Play-Mode:"2"`. |
+| `random_spoofed_ip` | `() -> String` | Random Indian-looking IPv4 for `x-forwarded-for`. |
+
+Constants: `ONEROOM_VERSION_NAME` ("4.0.01.0813.03"), `ONEROOM_CRONET` ("Cronet/135.0.7012.3").
 
 ### `parse` module
 
@@ -293,7 +326,7 @@ The `sparkbox-ffi` crate builds a `cdylib`/`staticlib`
 
 | Function | In | `data` payload on success |
 | --- | --- | --- |
-| `sparkbox_core_version()` | — | `{"version":"0.1.0","blockAdult":true}` |
+| `sparkbox_core_version()` | — | `{"version":"0.2.0","blockAdult":true}` |
 | `sparkbox_set_block_adult(blocked: int)` | 0/1 | `{"blockAdult":…}` |
 | `sparkbox_home()` | — | `[HomeSection]` |
 | `sparkbox_suggest(query: cstr)` | query | `[String]` |

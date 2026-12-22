@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-/* {"ok":true,"data":{"version":"0.1.0","blockAdult":true}} */
+/* {"ok":true,"data":{"version":"0.2.0","blockAdult":true}} */
 char *sparkbox_core_version(void);
 
 /* {"ok":true,"data":{"blockAdult":bool}} — 1 = hide adult content */

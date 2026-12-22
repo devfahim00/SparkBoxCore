@@ -65,9 +65,12 @@ modifying it.
                │ signed HTTPS (HMAC-MD5)         │ plain HTTPS + bearer
 ┌──────────────▼──────────────┐   ┌──────────────▼──────────────────┐
 │   MovieBox mobile BFF       │   │   MovieBox web (h5) API         │
-│   api3.aoneroom.com         │   │   movie-box.co                  │
-│   apig.inmoviebox.com       │   │   (global fallback, any region) │
-│   (region-locked)           │   │                                 │
+│   host pool (0.2.0):       │   │   movie-box.co                  │
+│   api6/api5/api4/api4sg/   │   │   (global fallback, any region) │
+│   api3/api6sg.aoneroom.com │   │                                 │
+│   + api.inmoviebox.com     │   │                                 │
+│   visitor-login session    │   │                                 │
+│   (region-locked)          │   │                                 │
 └─────────────────────────────┘   └─────────────────────────────────┘
 ```
 

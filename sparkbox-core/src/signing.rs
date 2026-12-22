@@ -13,6 +13,53 @@ use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use url::Url;
 
+/// SHA-256 of the stock signing certificate the oneroom app pins.
+///
+/// Embedded in every `x-client-build` build tag (see [`client_build_tag`]).
+pub const STOCK_CERT_SHA256: &str =
+    "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410";
+
+/// Salt mixed into the build-tag hash.
+const BUILD_TAG_SALT: &str = "oneroom";
+
+/// Millisecond `stamp` of a build tag: seconds + millis, then a fixed `000`
+/// and a 3-digit random part — `"<s><mmm>000<rand>"`.
+fn build_tag_stamp(ts_ms: u64, rand_part: u32) -> String {
+    format!("{}{:03}000{}", ts_ms / 1000, ts_ms % 1000, rand_part)
+}
+
+/// `"<stamp>.<md5(cert + salt + stamp)>"` for a given certificate hash.
+///
+/// Public so tests can pin vectors against arbitrary (fake) certificates.
+pub fn build_tag_for_cert(ts_ms: u64, rand_part: u32, cert_sha256_hex: &str) -> String {
+    let stamp = build_tag_stamp(ts_ms, rand_part);
+    let hash = md5_hex(format!("{}{}{}", cert_sha256_hex, BUILD_TAG_SALT, stamp).as_bytes());
+    format!("{stamp}.{hash}")
+}
+
+/// A fresh `x-client-build` value for the stock certificate.
+pub fn client_build_tag(ts_ms: u64) -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    build_tag_for_cert(ts_ms, rng.gen_range(0..1000u32), STOCK_CERT_SHA256)
+}
+
+/// Insert (or replace) the `X-Client-Build` key inside an `x-client-info`
+/// JSON blob, returning the re-serialized blob. Non-JSON input is returned
+/// untouched (the request still goes out, just without the tag inside).
+pub fn inject_build_tag(client_info_json: &str, tag: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(client_info_json) else {
+        return client_info_json.to_string();
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "X-Client-Build".to_string(),
+            serde_json::Value::String(tag.to_string()),
+        );
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| client_info_json.to_string())
+}
+
 /// Current unix time in milliseconds.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -273,5 +320,65 @@ mod tests {
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(id, random_device_id());
+    }
+
+    // ------------------------------------------------------------ build tag
+
+    /// sha256("stock-certificate"), the fake certificate used by the vector
+    /// below (the real app pins [`STOCK_CERT_SHA256`]).
+    const TEST_CERT_SHA256: &str =
+        "1d577a48483a9dff6d67c73f331a96ce35553acfb916a28a55533320126de01f";
+
+    #[test]
+    fn build_tag_matches_published_vectors() {
+        // Vectors derived independently with Python hashlib.
+        assert_eq!(
+            build_tag_for_cert(1_700_000_000_123, 45, TEST_CERT_SHA256),
+            "170000000012300045.1a8f8b991f95799fba169a8a7f889ebc"
+        );
+        assert_eq!(
+            build_tag_for_cert(1_700_000_000_007, 7, TEST_CERT_SHA256),
+            "17000000000070007.d1c4e3525f7a8bf894ffdb6fcda377b2"
+        );
+    }
+
+    #[test]
+    fn build_tag_stamp_shape() {
+        assert_eq!(build_tag_stamp(1_700_000_000_123, 45), "170000000012300045");
+        assert_eq!(build_tag_stamp(1_700_000_000_007, 7), "17000000000070007");
+        // millis carry no digits for a whole-second ts
+        assert_eq!(build_tag_stamp(1_700_000_000_000, 0), "17000000000000000");
+    }
+
+    #[test]
+    fn client_build_tag_uses_stock_cert_shape() {
+        let tag = client_build_tag(1_700_000_000_123);
+        let (stamp, hash) = tag.split_once('.').expect("stamp.hash shape");
+        assert!(stamp.starts_with("1700000000123"));
+        // 10s + 3ms digits + "000" + 1..3 random digits → 17..19 chars
+        assert!((17..=19).contains(&stamp.len()));
+        assert!(stamp.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(hash.len(), 32);
+        assert!(hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // two tags for the same ms differ only through the random part
+        let other = client_build_tag(1_700_000_000_123);
+        let (other_stamp, _) = other.split_once('.').expect("stamp.hash shape");
+        assert!((17..=19).contains(&other_stamp.len())); // 1..3-digit rand part
+    }
+
+    #[test]
+    fn inject_build_tag_inserts_and_replaces() {
+        let tagged = inject_build_tag(r#"{"device_id":"d1"}"#, "stamp.hash");
+        let parsed: serde_json::Value = serde_json::from_str(&tagged).expect("valid JSON");
+        assert_eq!(parsed["device_id"], "d1");
+        assert_eq!(parsed["X-Client-Build"], "stamp.hash");
+
+        let replaced = inject_build_tag(&tagged, "new.tag");
+        let parsed: serde_json::Value = serde_json::from_str(&replaced).expect("valid JSON");
+        assert_eq!(parsed["X-Client-Build"], "new.tag");
+
+        assert_eq!(inject_build_tag("not json", "stamp.hash"), "not json");
     }
 }
