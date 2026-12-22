@@ -480,6 +480,23 @@ impl MovieBoxClient {
             }
         }
         if out.is_empty() {
+            // The h5 play endpoint answers 403 PLAY_V2_REQUIRED for part of
+            // the catalog now; retry every variant through the mobile
+            // play-info/v2 flow before giving up (mirrors the standalone
+            // MovieBox client's stream source).
+            for (name, sid, _path) in &variants {
+                for (se_num, ep_num) in attempts {
+                    let links = self
+                        .play_info_links(name, sid, *se_num, *ep_num, &mut cap_keys)
+                        .await;
+                    if !links.is_empty() {
+                        out.extend(links);
+                        break;
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
             let mut msg = format!("No streams (se={se} ep={ep})");
             if d.detail_path.is_empty() {
                 msg.push_str(&format!(" | no detailPath, {}", d.note));
@@ -508,6 +525,106 @@ impl MovieBoxClient {
             links: out,
             subtitles,
         })
+    }
+
+    /// Stream links from the mobile `play-info/v2` manifest for one
+    /// variant/episode — the fallback when the h5 play call yields nothing.
+    ///
+    /// Streams are de-duplicated by URL and placeholder/deprecation clips
+    /// are skipped; each link carries the CDN headers the standalone client
+    /// sends (`Referer`, app UA, cleaned `signCookie`).
+    async fn play_info_links(
+        &self,
+        name: &str,
+        sid: &str,
+        se_num: i64,
+        ep_num: i64,
+        cap_keys: &mut Vec<(String, String)>,
+    ) -> Vec<StreamLink> {
+        let path = if se_num == 0 && ep_num == 0 {
+            format!("/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={sid}")
+        } else {
+            format!(
+                "/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={sid}&se={se_num}&ep={ep_num}"
+            )
+        };
+        let Ok(root) = self
+            .get_root_auth(&path, reqwest::header::HeaderMap::new())
+            .await
+        else {
+            return Vec::new();
+        };
+        let data = root.get("data").and_then(Value::as_object);
+        let streams = get_arr(data.and_then(|d| d.get("streams")));
+        let mut out = Vec::new();
+        for st in streams {
+            let u = s(st, "url");
+            if u.is_empty() || is_deprecation_notice_url(&u) {
+                continue; // placeholder / deprecation clip
+            }
+            let fmt = s(st, "format").to_lowercase();
+            let kind = if fmt.contains("dash") || u.contains(".mpd") {
+                StreamKind::Dash
+            } else if fmt.contains("hls") || u.contains(".m3u8") {
+                StreamKind::Hls
+            } else {
+                StreamKind::Mp4
+            };
+            let q = first_int(&s(st, "resolutions")).unwrap_or(0);
+            let mut headers = std::collections::BTreeMap::new();
+            headers.insert(
+                "Referer".to_string(),
+                super::mobile::STREAM_REFERER.to_string(),
+            );
+            headers.insert("User-Agent".to_string(), self.stream_user_agent());
+            let cookie = s(st, "signCookie");
+            if !cookie.is_empty() {
+                let clean = cookie
+                    .trim_end_matches(';')
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                headers.insert("Cookie".to_string(), clean);
+            }
+            let label = format!(
+                "{} · {} · {}",
+                name,
+                if q > 0 {
+                    format!("{q}p")
+                } else {
+                    "auto".to_string()
+                },
+                kind.as_str().to_uppercase()
+            );
+            let st_id = s(st, "id");
+            cap_keys.push((
+                sid.to_string(),
+                if st_id.is_empty() {
+                    format!("{sid}|{se_num}|{ep_num}")
+                } else {
+                    st_id
+                },
+            ));
+            out.push(StreamLink {
+                label,
+                quality: q,
+                url: u,
+                kind,
+                headers,
+            });
+        }
+        out
+    }
+
+    /// UA forwarded to stream CDNs: the app UA in oneroom mode, the mobile
+    /// browser UA in legacy mode.
+    fn stream_user_agent(&self) -> String {
+        self.identity
+            .as_ref()
+            .map(|id| id.user_agent.clone())
+            .unwrap_or_else(|| self.config.ua_mobile.clone())
     }
 
     /// One `subject/play` attempt for one variant/episode.
@@ -735,4 +852,37 @@ impl MovieBoxClient {
 /// Dart-style `s.length > n ? s.substring(0, n) : s` on char boundaries.
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+/// Placeholder/deprecation-notice clips the upstream serves instead of the
+/// real file for some titles (same fingerprints the standalone client skips).
+fn is_deprecation_notice_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("1c7de0bd3393702d9191801f15f88f8d")
+        || lower.contains("9a0461bc39da389663bf3dbb17091d3f")
+        || lower.contains("b164fbfb4347792950bdfbfb563d39d9")
+        || lower.contains("/notice.mp4")
+        || (lower.contains("macdn.aoneroom.com") && lower.contains("/other/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deprecation_notice_fingerprints() {
+        assert!(is_deprecation_notice_url(
+            "https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4"
+        ));
+        assert!(is_deprecation_notice_url(
+            "https://cdn.example.com/video/1C7DE0BD3393702D9191801F15F88F8D.mp4"
+        ));
+        assert!(is_deprecation_notice_url(
+            "https://cdn.example.com/notice.mp4"
+        ));
+        assert!(!is_deprecation_notice_url(
+            "https://sbcdn7.hakunaymatata.com/low/480p/21508460/v1/377798/index.mpd"
+        ));
+        assert!(!is_deprecation_notice_url(""));
+    }
 }

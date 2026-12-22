@@ -85,7 +85,7 @@ As a dependency in another crate:
 
 ```toml
 [dependencies]
-sparkbox-core = { git = "https://github.com/devfahim00/SparkBoxCore.git", tag = "v0.1.0" }
+sparkbox-core = { git = "https://github.com/devfahim00/SparkBoxCore.git", tag = "v0.2.0" }
 ```
 
 Every network call is async (works with any Tokio-compatible runtime):
@@ -191,11 +191,19 @@ server) so host migrations don't even require a rebuild:
 use sparkbox_core::{Config, MovieBoxClient};
 
 let cfg = Config::from_json(r#"{
-    "mobileBase": "https://new-mobile-host.example",
+    "mobileHosts": ["https://api6.aoneroom.com", "https://api5.aoneroom.com"],
     "h5Base":     "https://new-web-host.example"
 }"#)?;
 let client = MovieBoxClient::with_config(cfg);   // everything else stays default
 ```
+
+A 0.1.x `mobileBase` override still pins a single host, and
+`"identityMode": "legacy"` restores the pre-0.2.0 fixed header set. Since 0.2.0
+the default identity is a randomised `com.community.oneroom` handset (fresh
+UA/client-info per client, `x-client-build` tag, spoofed `x-forwarded-for`), the
+mobile BFF is addressed through a 7-host pool with automatic failover, and the
+visitor session bootstraps via `visitor-login` — see
+[docs/MOVIEBOX_PROTOCOL.md](docs/MOVIEBOX_PROTOCOL.md).
 
 A typical deployment fetches the config blob from its own server at startup and
 constructs the client with it, so a host migration needs no app update at all.
@@ -206,11 +214,12 @@ Every field, its default and the exact JSON key names are listed in
 
 | What changed upstream | Where the fix lands | App change needed |
 | --- | --- | --- |
-| Mobile / web host moved | `Config` (`mobileBase`, `h5Base`, `tokenUrl`) — even loadable as runtime JSON | none |
-| App version or UA blocked | `Config` (`uaV3`, `uaV4`, `clientInfoV3/4` overrides) | none |
+| Mobile / web host moved | `Config` (`mobileHosts`, `h5Base`, `tokenUrl`) — even loadable as runtime JSON; the pool fails over automatically meanwhile | none |
+| App version or UA blocked | `identity.rs` (oneroom identity material) — or `uaV3`/`uaV4` + `clientInfoV3/4` when running `identityMode:"legacy"` | none |
+| Build-tag / anti-bot headers changed | `signing.rs` (`client_build_tag`, `STOCK_CERT_SHA256`) | none |
 | Signing scheme changed | `sparkbox-core/src/signing.rs` + re-derive the vectors in `tests/core_tests.rs` | none |
 | Response shape changed | `sparkbox-core/src/parse.rs`, `mobile.rs`, `h5.rs` | none |
-| New endpoint / feature | core only — bump version, rebuild, swap the library | none (new features: bindings only) |
+| New endpoint / feature | core only — bump version, rebuild, swap the library (raw endpoints like `play_info_v2` are already public) | none (new features: bindings only) |
 
 The FFI/JSON contract in `bindings/sparkbox_core.h` is the stable boundary:
 an app compiled against it keeps working across core updates. The protocol

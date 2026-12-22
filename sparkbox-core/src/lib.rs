@@ -37,6 +37,7 @@
 pub mod config;
 pub mod content_filter;
 pub mod error;
+pub mod identity;
 pub mod models;
 pub mod parse;
 pub mod signing;
@@ -44,6 +45,7 @@ pub mod signing;
 mod client;
 mod h5;
 mod mobile;
+mod session;
 
 pub use client::MovieBoxClient;
 pub use config::Config;

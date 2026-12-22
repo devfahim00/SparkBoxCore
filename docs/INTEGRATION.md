@@ -153,7 +153,7 @@ Skip the FFI layer entirely and depend on the library:
 
 ```toml
 [dependencies]
-sparkbox-core = { git = "https://github.com/devfahim00/SparkBoxCore.git", tag = "v0.1.0" }
+sparkbox-core = { git = "https://github.com/devfahim00/SparkBoxCore.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -188,8 +188,12 @@ let client = MovieBoxClient::with_config(cfg);
 Only override what changed — missing fields keep the compiled defaults:
 
 ```json
-{ "mobileBase": "https://api3.aoneroom.com", "h5Base": "https://movie-box.co" }
+{ "mobileHosts": ["https://api6.aoneroom.com", "https://api5.aoneroom.com"], "h5Base": "https://movie-box.co" }
 ```
+
+A 0.1.x config like `{"mobileBase": "https://api3.aoneroom.com"}` still works:
+it pins that single host. Set `"identityMode": "legacy"` to restore the
+pre-0.2.0 fixed header set entirely.
 
 Field/key reference: [API_REFERENCE.md § Config](API_REFERENCE.md#config).
 
